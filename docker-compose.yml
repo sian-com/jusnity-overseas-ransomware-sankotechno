@@ -33,6 +33,10 @@ services:
     # 分離層：拠点の社内網（internal）だけにつなぐ。外へもグループ側へも出られない
     networks:
       - site_internal
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 
   edge:
     image: nginx:1.27-alpine
@@ -40,12 +44,20 @@ services:
       - ./edge/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
       - app
-    # WAN 側の口（:8080）だけをホストに出す。管理用の口（:8081）は出さない
+    # WAN 側の口（:8080）だけをホストに出す。管理用の口（127.0.0.1:8081）は出さない
     ports:
       - "127.0.0.1:${LAB_PORT:-23740}:8080"
     networks:
       - wan
       - site_internal
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
 
   # 分離層：グループの業務システムは別の internal ネットワークに置き、拠点の app・edge とは網を共有しない
   group:
@@ -54,6 +66,14 @@ services:
       - ./group/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     networks:
       - group_net
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
 
 networks:
   wan: {}

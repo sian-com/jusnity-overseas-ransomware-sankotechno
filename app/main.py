@@ -8,7 +8,7 @@ import hashlib
 import logging
 import os
 import secrets
-from typing import Optional
+from typing import Optional, Sequence
 
 import psycopg
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -23,6 +23,7 @@ VARIANT = "hardened-solution"
 # 認証層：続けて失敗した回数がこれに達したアカウントを LOCK_MINUTES 分だけ締め出す
 LOCK_THRESHOLD = 5
 LOCK_MINUTES = 15
+SESSION_TTL_MINUTES = 60
 
 # 権限層：共有ごとに読める役割（vendor・device_admin はどの共有も読めない）
 SHARE_ROLES = {
@@ -58,28 +59,55 @@ class AccountLocked(Exception):
     pass
 
 
-def check_password(conn, username: str, password: str) -> Optional[dict]:
-    """crypt() のハッシュで照合する。共有管理者・無効のアカウントは通さず、続けて失敗したら締め出す。"""
+def check_password(
+    conn,
+    username: str,
+    password: str,
+    required_role: Optional[str] = None,
+    disallowed_roles: Sequence[str] = (),
+) -> Optional[dict]:
+    """crypt() のハッシュで照合する。行ロックで競合を防ぎ、無効・対象外・ロック中アカウントでの bcrypt 計算を避ける。"""
     if len(username) > 64 or len(password) > 128:
         return None
     with conn.cursor() as cur:
         cur.execute(
             "SELECT account_id, username, role, enabled, is_factory_default, "
-            "(locked_until IS NOT NULL AND locked_until > now()) AS locked, "
-            "(password_hash = crypt(%s, password_hash)) AS password_ok "
-            "FROM lab_device_accounts WHERE username = %s",
-            (password, username),
+            "(locked_until IS NOT NULL AND locked_until > now()) AS locked "
+            "FROM lab_device_accounts WHERE username = %s FOR UPDATE",
+            (username,),
         )
         row = cur.fetchone()
         if not row or not row["enabled"] or row["is_factory_default"]:
+            conn.rollback()
+            return None
+        if required_role and row["role"] != required_role:
+            conn.rollback()
+            return None
+        if row["role"] in disallowed_roles:
+            conn.rollback()
             return None
         if row["locked"]:
+            conn.rollback()
             raise AccountLocked()
-        if not row["password_ok"]:
+        cur.execute(
+            "SELECT (password_hash = crypt(%s, password_hash)) AS password_ok "
+            "FROM lab_device_accounts WHERE account_id = %s",
+            (password, row["account_id"]),
+        )
+        pw_row = cur.fetchone()
+        if not pw_row or not pw_row["password_ok"]:
             cur.execute(
-                "UPDATE lab_device_accounts SET failed_count = failed_count + 1, "
-                "locked_until = CASE WHEN failed_count + 1 >= %s "
-                "THEN now() + make_interval(mins => %s) ELSE locked_until END "
+                "UPDATE lab_device_accounts "
+                "SET failed_count = CASE "
+                "        WHEN locked_until IS NOT NULL AND locked_until <= now() THEN 1 "
+                "        ELSE failed_count + 1 "
+                "    END, "
+                "    locked_until = CASE "
+                "        WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= now() "
+                "                   THEN 1 ELSE failed_count + 1 END) >= %s "
+                "        THEN now() + make_interval(mins => %s) "
+                "        ELSE NULL "
+                "    END "
                 "WHERE account_id = %s",
                 (LOCK_THRESHOLD, LOCK_MINUTES, row["account_id"]),
             )
@@ -93,12 +121,23 @@ def check_password(conn, username: str, password: str) -> Optional[dict]:
     return {"account_id": row["account_id"], "username": row["username"], "role": row["role"]}
 
 
-def login_or_error(conn, body: "LoginIn", required_role: Optional[str] = None) -> dict:
+def login_or_error(
+    conn,
+    body: "LoginIn",
+    required_role: Optional[str] = None,
+    disallowed_roles: Sequence[str] = (),
+) -> dict:
     try:
-        account = check_password(conn, body.username, body.password)
+        account = check_password(
+            conn,
+            body.username,
+            body.password,
+            required_role=required_role,
+            disallowed_roles=disallowed_roles,
+        )
     except AccountLocked:
         raise HTTPException(status_code=423, detail="account_locked")
-    if not account or (required_role and account["role"] != required_role):
+    if not account:
         raise HTTPException(status_code=401, detail="invalid_credentials")
     return account
 
@@ -107,18 +146,18 @@ def allowed_shares(role: str) -> list:
     return sorted(s for s, roles in SHARE_ROLES.items() if role in roles)
 
 
-def issue_session(conn, account: dict) -> str:
+def issue_session(conn, account: dict, scope: str) -> str:
     token = secrets.token_urlsafe(24)
     with conn.cursor() as cur:
         cur.execute(
-            "INSERT INTO lab_sessions (token_hash, account_id) VALUES (%s, %s)",
-            (token_digest(token), account["account_id"]),
+            "INSERT INTO lab_sessions (token_hash, account_id, scope) VALUES (%s, %s, %s)",
+            (token_digest(token), account["account_id"], scope),
         )
     conn.commit()
     return token
 
 
-def current_account(conn, authorization: Optional[str]) -> dict:
+def current_account(conn, authorization: Optional[str], required_scope: str) -> dict:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="authentication_required")
     token = authorization.removeprefix("Bearer ").strip()
@@ -126,14 +165,20 @@ def current_account(conn, authorization: Optional[str]) -> dict:
         raise HTTPException(status_code=401, detail="authentication_required")
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT a.account_id, a.username, a.role FROM lab_sessions s "
+            "SELECT a.account_id, a.username, a.role, s.scope FROM lab_sessions s "
             "JOIN lab_device_accounts a ON a.account_id = s.account_id "
-            "WHERE s.token_hash = %s AND a.enabled AND NOT a.is_factory_default",
-            (token_digest(token),),
+            "WHERE s.token_hash = %s "
+            "  AND a.enabled "
+            "  AND NOT a.is_factory_default "
+            "  AND (a.locked_until IS NULL OR a.locked_until <= now()) "
+            "  AND s.created_at > now() - make_interval(mins => %s)",
+            (token_digest(token), SESSION_TTL_MINUTES),
         )
         row = cur.fetchone()
     if not row:
         raise HTTPException(status_code=401, detail="authentication_required")
+    if row["scope"] != required_scope:
+        raise HTTPException(status_code=403, detail="forbidden")
     return row
 
 
@@ -150,22 +195,23 @@ def ready():
 @app.post("/remote/login")
 def remote_login(body: LoginIn):
     with get_conn() as conn:
-        account = login_or_error(conn, body)
-        token = issue_session(conn, account)
+        # 機器管理者（device_admin）は WAN 側のリモート接続口からはログインさせない
+        account = login_or_error(conn, body, disallowed_roles=("device_admin",))
+        token = issue_session(conn, account, scope="remote")
     return {"token": token, "username": account["username"], "role": account["role"]}
 
 
 @app.get("/remote/shares")
 def list_shares(authorization: Optional[str] = Header(default=None)):
     with get_conn() as conn:
-        account = current_account(conn, authorization)
+        account = current_account(conn, authorization, required_scope="remote")
     return {"shares": allowed_shares(account["role"])}
 
 
 @app.get("/remote/shares/{share}/files")
 def list_share_files(share: str, authorization: Optional[str] = Header(default=None)):
     with get_conn() as conn:
-        account = current_account(conn, authorization)
+        account = current_account(conn, authorization, required_scope="remote")
         if share not in allowed_shares(account["role"]):
             raise HTTPException(status_code=403, detail="forbidden")
         with conn.cursor() as cur:
@@ -182,7 +228,7 @@ def list_share_files(share: str, authorization: Optional[str] = Header(default=N
 @app.get("/remote/files/{file_id}")
 def get_file(file_id: int, authorization: Optional[str] = Header(default=None)):
     with get_conn() as conn:
-        account = current_account(conn, authorization)
+        account = current_account(conn, authorization, required_scope="remote")
         with conn.cursor() as cur:
             # 許可されない共有のファイルは「無い」と同じ 404 を返す（有無を知らせない）
             cur.execute(
@@ -202,14 +248,14 @@ def get_file(file_id: int, authorization: Optional[str] = Header(default=None)):
 def device_admin_login(body: LoginIn):
     with get_conn() as conn:
         account = login_or_error(conn, body, required_role="device_admin")
-        token = issue_session(conn, account)
+        token = issue_session(conn, account, scope="device_admin")
     return {"token": token, "username": account["username"], "role": account["role"]}
 
 
 @app.get("/device-admin/config")
 def device_admin_config(authorization: Optional[str] = Header(default=None)):
     with get_conn() as conn:
-        account = current_account(conn, authorization)
+        account = current_account(conn, authorization, required_scope="device_admin")
         if account["role"] != "device_admin":
             raise HTTPException(status_code=403, detail="forbidden")
         with conn.cursor() as cur:

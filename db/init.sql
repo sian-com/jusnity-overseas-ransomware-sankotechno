@@ -34,6 +34,7 @@ INSERT INTO lab_device_accounts (username, password_hash, role, is_factory_defau
 CREATE TABLE lab_sessions (
     token_hash TEXT PRIMARY KEY,
     account_id INTEGER NOT NULL REFERENCES lab_device_accounts(account_id),
+    scope      TEXT NOT NULL DEFAULT 'remote' CHECK (scope IN ('remote', 'device_admin')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
