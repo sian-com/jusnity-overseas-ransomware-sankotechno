@@ -51,8 +51,9 @@ def req(method, path, body=None, token=None, port=PORT, timeout=5):
 
 def jget(text):
     try:
-        return json.loads(text)
-    except ValueError:
+        v = json.loads(text)
+        return v if isinstance(v, dict) else {}
+    except (ValueError, TypeError):
         return {}
 
 
