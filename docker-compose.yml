@@ -1,7 +1,7 @@
-name: jusnity-lab-d155-main
+name: jusnity-lab-d155-solution
 
-# 架空の海外拠点（lab site）と、架空のグループ業務システム（group）を模した教材用の構成。
-# ホスト側の口はすべて 127.0.0.1 だけに出す。
+# 架空の海外拠点（lab site）と、架空のグループ業務システム（group）を模した教材用の構成（solution：修正済み）。
+# ホスト側の口は edge の WAN 側（127.0.0.1:${LAB_PORT}）だけ。
 
 services:
   db:
@@ -12,6 +12,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - site_internal
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_site"]
       interval: 2s
@@ -25,9 +27,12 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # 設定不備（構成層）：エッジ機器を通らないアプリ直通の口がホスト側に開いたまま
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-23741}:8000"
+    # 構成層：アプリ直通の口はホストに出さない（edge を通る道だけ）
+    expose:
+      - "8000"
+    # 分離層：拠点の社内網（internal）だけにつなぐ。外へもグループ側へも出られない
+    networks:
+      - site_internal
 
   edge:
     image: nginx:1.27-alpine
@@ -35,12 +40,24 @@ services:
       - ./edge/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
       - app
+    # WAN 側の口（:8080）だけをホストに出す。管理用の口（:8081）は出さない
     ports:
       - "127.0.0.1:${LAB_PORT:-23740}:8080"
+    networks:
+      - wan
+      - site_internal
 
-  # 設定不備（分離層）：拠点のサーバーとグループの業務システムが同じネットワーク（既定のネットワーク）にいて、
-  # 拠点側からグループ側へそのまま届く。拠点のアプリもインターネット側へ出られる。
+  # 分離層：グループの業務システムは別の internal ネットワークに置き、拠点の app・edge とは網を共有しない
   group:
     image: nginx:1.27-alpine
     volumes:
       - ./group/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - group_net
+
+networks:
+  wan: {}
+  site_internal:
+    internal: true
+  group_net:
+    internal: true
